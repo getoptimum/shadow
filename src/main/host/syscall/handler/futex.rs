@@ -2,7 +2,7 @@ use linux_api::errno::Errno;
 use linux_api::futex::{FUTEX_BITSET_MATCH_ANY, FutexOpFlags};
 use shadow_shim_helper_rs::emulated_time::EmulatedTime;
 use shadow_shim_helper_rs::simulation_time::SimulationTime;
-use shadow_shim_helper_rs::syscall_types::ForeignPtr;
+use shadow_shim_helper_rs::syscall_types::{ForeignPtr, ManagedPhysicalMemoryAddr};
 
 use crate::core::worker::Worker;
 use crate::cshadow as c;
@@ -10,6 +10,7 @@ use crate::host::futex_table::FutexRef;
 use crate::host::syscall::handler::{SyscallContext, SyscallHandler};
 use crate::host::syscall::type_formatting::SyscallNonDeterministicArg;
 use crate::host::syscall::types::SyscallError;
+use crate::utility::proc_maps;
 
 impl SyscallHandler {
     log_syscall!(
@@ -43,6 +44,11 @@ impl SyscallHandler {
         let options = op.intersection(POSSIBLE_OPTIONS);
         let operation = op.difference(POSSIBLE_OPTIONS);
 
+        // A process-shared futex (no FUTEX_PRIVATE_FLAG) may live in memory
+        // shared between processes, so we key it by its backing file rather than
+        // the per-process virtual address. Private futexes keep the fast path.
+        let is_private = options.contains(FutexOpFlags::FUTEX_PRIVATE_FLAG);
+
         log::trace!(
             "futex called with addr={uaddr:p} op={op:?} (operation={operation:?} and options={options:?}) and val={val}",
         );
@@ -50,18 +56,34 @@ impl SyscallHandler {
         match operation {
             FutexOpFlags::FUTEX_WAIT => {
                 log::trace!("Handling FUTEX_WAIT operation {operation:?}");
-                return Self::futex_wait_helper(ctx, uaddr, val, utime, TimeoutType::Relative);
+                return Self::futex_wait_helper(
+                    ctx,
+                    uaddr,
+                    val,
+                    utime,
+                    TimeoutType::Relative,
+                    is_private,
+                );
             }
             FutexOpFlags::FUTEX_WAKE => {
                 log::trace!("Handling FUTEX_WAKE operation {operation:?}");
                 // TODO: Should we do better than a cast here? Maybe should add a test for this,
                 // and/or warn if it overflows?
-                return Ok(Self::futex_wake_helper(ctx, uaddr.cast::<()>(), val) as i32);
+                return Ok(
+                    Self::futex_wake_helper(ctx, uaddr.cast::<()>(), val, is_private) as i32,
+                );
             }
             FutexOpFlags::FUTEX_WAIT_BITSET => {
                 log::trace!("Handling FUTEX_WAIT_BITSET operation {operation:?} bitset {val3:b}");
                 if val3 == FUTEX_BITSET_MATCH_ANY {
-                    return Self::futex_wait_helper(ctx, uaddr, val, utime, TimeoutType::Absolute);
+                    return Self::futex_wait_helper(
+                        ctx,
+                        uaddr,
+                        val,
+                        utime,
+                        TimeoutType::Absolute,
+                        is_private,
+                    );
                 }
                 // Other bitsets not yet handled.
             }
@@ -70,7 +92,9 @@ impl SyscallHandler {
                 if val3 == FUTEX_BITSET_MATCH_ANY {
                     // TODO: Should we do better than a cast here? Maybe should add a test for this,
                     // and/or warn if it overflows?
-                    return Ok(Self::futex_wake_helper(ctx, uaddr.cast::<()>(), val) as i32);
+                    return Ok(
+                        Self::futex_wake_helper(ctx, uaddr.cast::<()>(), val, is_private) as i32,
+                    );
                 }
                 // Other bitsets not yet handled.
             }
@@ -81,9 +105,14 @@ impl SyscallHandler {
         Err(Errno::ENOSYS.into())
     }
 
-    fn futex_wake_helper(ctx: &mut SyscallContext, ptr: ForeignPtr<()>, num_wakeups: u32) -> u32 {
+    fn futex_wake_helper(
+        ctx: &mut SyscallContext,
+        ptr: ForeignPtr<()>,
+        num_wakeups: u32,
+        is_private: bool,
+    ) -> u32 {
         // convert the virtual ptr to a physical ptr that can uniquely identify the futex
-        let ptr = ctx.objs.process.physical_address(ptr);
+        let ptr = futex_key(ctx, ptr, is_private);
 
         // lookup the futex in the futex table
         let table = ctx.objs.host.futextable_borrow();
@@ -113,6 +142,7 @@ impl SyscallHandler {
         expected_val: u32,
         timeout: ForeignPtr<linux_api::time::kernel_timespec>,
         timeout_type: TimeoutType,
+        is_private: bool,
     ) -> Result<i32, SyscallError> {
         let mem = ctx.objs.process.memory_borrow();
 
@@ -138,7 +168,7 @@ impl SyscallHandler {
         }
 
         // convert the virtual ptr to a physical ptr that can uniquely identify the futex
-        let ptr = ctx.objs.process.physical_address(ptr.cast::<()>());
+        let ptr = futex_key(ctx, ptr.cast::<()>(), is_private);
 
         // check if we already have a futex
         let mut table = ctx.objs.host.futextable_borrow_mut();
@@ -246,6 +276,52 @@ impl SyscallHandler {
         warn_once_then_debug!("set_robust_list was called but we don't yet support it");
         Err(Errno::ENOSYS)
     }
+}
+
+/// Compute the futex-table key for a user-space address. A process-shared futex
+/// (`is_private == false`) that lives in a shared, file-backed region is keyed by
+/// its backing file (device+inode) and file offset, so the same shared page
+/// yields the same key in every process, enabling cross-process wait/wake.
+/// Everything else falls back to the per-process physical address.
+fn futex_key(
+    ctx: &SyscallContext,
+    ptr: ForeignPtr<()>,
+    is_private: bool,
+) -> ManagedPhysicalMemoryAddr {
+    if !is_private {
+        if let Some(key) = shared_futex_key(ctx, ptr) {
+            return ManagedPhysicalMemoryAddr::from(key);
+        }
+    }
+    ctx.objs.process.physical_address(ptr)
+}
+
+/// If `ptr` is in a shared, file-backed region of the managed process, return a
+/// stable 64-bit key derived from the backing file (device+inode) and file
+/// offset, read from the native process's `/proc/<pid>/maps`. Returns `None`
+/// otherwise. Only used for process-shared futexes, so the (relatively costly)
+/// maps read never happens on the hot path of private futexes.
+fn shared_futex_key(ctx: &SyscallContext, ptr: ForeignPtr<()>) -> Option<u64> {
+    let addr = usize::from(ptr);
+    let native_pid = ctx.objs.process.native_pid().as_raw_nonzero().get();
+    let mapping = proc_maps::mappings_for_pid(native_pid)
+        .ok()?
+        .into_iter()
+        .find(|m| addr >= m.begin && addr < m.end)?;
+    // Anonymous shared memory has inode 0 and no stable cross-process identity
+    // here, so only file-backed shared regions get a cross-process key.
+    if mapping.sharing != proc_maps::Sharing::Shared || mapping.inode == 0 {
+        return None;
+    }
+    let file_offset = (mapping.offset as u64).wrapping_add((addr - mapping.begin) as u64);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&mapping.device_major, &mut hasher);
+    std::hash::Hash::hash(&mapping.device_minor, &mut hasher);
+    std::hash::Hash::hash(&mapping.inode, &mut hasher);
+    std::hash::Hash::hash(&file_offset, &mut hasher);
+    // Set the top bit so this can't collide with physical_address()'s
+    // (pid << 48) | vaddr keys (realistic pids never set bit 63).
+    Some(std::hash::Hasher::finish(&hasher) | (1u64 << 63))
 }
 
 /// The type of futex-wait timeout.
